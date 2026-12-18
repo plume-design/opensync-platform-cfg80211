@@ -761,7 +761,7 @@ util_wifi_get_all_phy_vif_type(const char *phy, char *buf, int len, char *type)
         return -1;
 
     for (p = readdir(d); p ; p = readdir(d)) {
-        if (p->d_name && strncmp(p->d_name, ".", 1) &&
+        if (strncmp(p->d_name, ".", 1) &&
             util_get_opmode(p->d_name, mode, sizeof(mode)) && !strcmp(mode, type)) {
             phy_name = strchomp(R(F(CONFIG_MAC80211_WIPHY_PATH"/%s/device/net/%s/phy80211/name",
                             phy, p->d_name)), "\r\n ");
@@ -802,7 +802,7 @@ util_wifi_get_phy_any_vif(const char *phy,
         return -1;
 
     for (p = readdir(d); p ; p = readdir(d)) {
-        if (p->d_name && strncmp(p->d_name, ".", 1)) {
+        if (strncmp(p->d_name, ".", 1)) {
             phy_name = strchomp(R(F(CONFIG_MAC80211_WIPHY_PATH"/%s/device/net/%s/phy80211/name",
                             phy, p->d_name)), "\r\n ");
 
@@ -841,7 +841,7 @@ util_wifi_get_phy_any_vif_type(const char *phy,
         return -1;
 
     for (p = readdir(d); p ; p = readdir(d)) {
-        if (p->d_name && strncmp(p->d_name, ".", 1) &&
+        if (strncmp(p->d_name, ".", 1) &&
             util_get_opmode(p->d_name, mode, sizeof(mode)) && !strcmp(mode, type)) {
             phy_name = strchomp(R(F(CONFIG_MAC80211_WIPHY_PATH"/%s/device/net/%s/phy80211/name",
                             phy, p->d_name)), "\r\n ");
@@ -952,7 +952,7 @@ util_wifi_get_phy_vifs(const char *phy,
         return -1;
 
     for (p = readdir(d); p ; p = readdir(d)) {
-        if (p->d_name && strncmp(p->d_name, ".", 1))
+        if (strncmp(p->d_name, ".", 1))
             snprintf(buf + strlen(buf), len - strlen(buf), "%s ", p->d_name);
     }
 

@@ -74,7 +74,7 @@ util_wifi_get_phy_all_vifs(const char *phy,
         return -1;
 
     for (p = readdir(d); p ; p = readdir(d)) {
-        if (p->d_name && strncmp(p->d_name, ".", 1)) {
+        if (strncmp(p->d_name, ".", 1)) {
             phy_name = strchomp(R(F(CONFIG_MAC80211_WIPHY_PATH"/%s/device/net/%s/phy80211/name",
                             phy, p->d_name)), "\r\n ");
 

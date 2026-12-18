@@ -24,8 +24,6 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-#include "target_util.h"
-
 /* libc */
 #include <string.h>
 #include <limits.h>
@@ -35,6 +33,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <glob.h>
 #include <inttypes.h>
 #include <errno.h>
+#include <libgen.h>
 
 /* 3rd party */
 #include <netlink/msg.h>
@@ -54,12 +53,15 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <nl_80211.h>
 #include <kconfig.h>
 
-#include "target_util.h"
 #include <cr_nl_cmd.h>
+#include <mtk_ap_bss_info.h>
 #include <mtk_ap_mld_info.h>
 #include <mtk_sta_mld_info.h>
 #include <mtk_assoc_req_frm.h>
 #include <mtk_dfs_cac_req_frm.h>
+#include <mtk_vendor_event.h>
+#include <mtk_vendor_cmd.h>
+#include <mtk_scan_dump_req_frm.h>
 
 /* osw */
 #include <osw_drv.h>
@@ -95,6 +97,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define BUFFER_SIZE 64
 
 #include "osw_plat_cfg80211_drv_id.c.h"
+#include "osw_plat_cfg80211_mtk_atf.c.h"
+#include "osw_plat_cfg80211_logan_mbo_oce.c.h"
 
 /* This is the global module state. Anything
  * long-running (sockets, observers) should go
@@ -102,12 +106,37 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 struct osw_plat_cfg80211 {
     struct osw_state_observer state_obs;
+    struct nl_conn *nl_conn;
+    struct nl_conn_subscription *nl_conn_sub;
     struct osw_drv_nl80211_ops *nl_ops;
     struct osw_drv_nl80211_hook *nl_hook;
     struct osw_hostap *hostap;
     struct osw_hostap_hook *hostap_hook;
     struct osw_drv *drv_nl80211;
+    bool rsno_supported;            /* RSNO (RSN Overriding) engine present in wpa_supplicant */
+    bool wpas_has_rsn_overriding;   /* wpa_supplicant parses the 'rsn_overriding' config token */
 };
+
+static const char *
+osw_plat_cfg80211_phy_name_to_wiphy_name(struct osw_plat_cfg80211 *m, const char *phy_name)
+{
+    if (WARN_ON(m == NULL)) return NULL;
+    if (WARN_ON(phy_name == NULL)) return NULL;
+    int radio_index = 0;
+    const struct nl_80211_phy *phy = m->nl_ops->get_phy_info_fn(m->nl_ops, phy_name, &radio_index);
+    (void)radio_index; /* unused */
+    return phy ? phy->name : NULL;
+}
+
+static int
+osw_plat_cfg80211_phy_name_to_radio_index(struct osw_plat_cfg80211 *m, const char *phy_name)
+{
+    if (WARN_ON(m == NULL)) return -1;
+    if (WARN_ON(phy_name == NULL)) return -1;
+    int radio_index = -1;
+    const struct nl_80211_phy *phy = m->nl_ops->get_phy_info_fn(m->nl_ops, phy_name, &radio_index);
+    return phy ? radio_index : -1;
+}
 
 static bool
 osw_plat_cfg80211_is_enabled(void)
@@ -124,14 +153,15 @@ osw_plat_cfg80211_is_disabled(void)
 }
 
 static const char *
-osw_plat_cfg80211_phy_to_special_vif(const char *phy_name)
+osw_plat_cfg80211_wiphy_to_special_vif(const char *wiphy_name)
 {
+    if (wiphy_name == NULL) return NULL;
     static const char *names[] = { "ra0", "rai0", "rax0" };
     size_t i;
     for (i = 0; i < ARRAY_SIZE(names); i++) {
         const char *path = strfmta("/sys/class/net/%s/phy80211/name", names[i]);
         char *name = strchomp(file_geta(path), "\n\t ");
-        if (name && strcmp(name, phy_name) == 0) {
+        if (name && strcmp(name, wiphy_name) == 0) {
             return names[i];
         }
     }
@@ -180,6 +210,24 @@ static char *osw_plat_cfg80211_hostapd_get_status(const char *vif, const char *k
     return NULL;
 }
 
+static bool
+osw_plat_cfg80211_hostap_chanwidth_from_int(const int value,
+                                            enum osw_hostap_conf_chanwidth *width)
+{
+    const enum osw_hostap_conf_chanwidth w = value;
+
+    switch (w) {
+        case OSW_HOSTAP_CONF_CHANWIDTH_20MHZ_40MHZ:
+        case OSW_HOSTAP_CONF_CHANWIDTH_80MHZ:
+        case OSW_HOSTAP_CONF_CHANWIDTH_160MHZ:
+        case OSW_HOSTAP_CONF_CHANWIDTH_80P80MHZ:
+        case OSW_HOSTAP_CONF_CHANWIDTH_320MHZ:
+            *width = w;
+            return true;
+    }
+    return false;
+}
+
 static void
 osw_plat_cfg80211_update_dfs_status(
         const char *phy_name,
@@ -202,15 +250,18 @@ osw_plat_cfg80211_update_dfs_status(
 
     oper_chwidth_str = osw_plat_cfg80211_hostapd_get_status(vif_name, "vht_oper_chwidth");
     if (!oper_chwidth_str) goto end;
-    const int oper_chwidth = atoi(oper_chwidth_str);
+    enum osw_hostap_conf_chanwidth oper_chwidth;
+    if (osw_plat_cfg80211_hostap_chanwidth_from_int(atoi(oper_chwidth_str), &oper_chwidth) == false) {
+        LOGW(LOG_PREFIX_VIF(phy_name, vif_name, "unknown vht_oper_chwidth: %s"), oper_chwidth_str);
+        goto end;
+    }
 
     vap_state = osw_plat_cfg80211_hostapd_get_status(vif_name, "state");
     if (!vap_state) goto end;
 
-    /* Calculate the current frequency range */
-    int freq_min;
+    int freq_min = 0;
     int center_freq;
-    int freq_max;
+    int freq_max = 0;
 
     /* center freq = 5 GHz + (5 * index) */
     center_freq = 5000 + 5 * freq_seg0_idx;
@@ -251,14 +302,14 @@ osw_plat_cfg80211_update_dfs_status(
         if ((c->control_freq_mhz >= freq_min) &&
             (c->control_freq_mhz <= freq_max) &&
             (cac_active == 1)) {
-                LOGI(LOG_PREFIX_VIF(phy_name, vif_name, "cac start on %d"), c->control_freq_mhz);
+                LOGD(LOG_PREFIX_VIF(phy_name, vif_name, "cac start on %d"), c->control_freq_mhz);
                 cs->dfs_state = OSW_CHANNEL_DFS_CAC_IN_PROGRESS;
         }
-        
+
         if ((c->control_freq_mhz >= freq_min) &&
             (c->control_freq_mhz <= freq_max) &&
             (!strcmp(vap_state, "DFS"))) {
-            LOGI(LOG_PREFIX_VIF(phy_name, vif_name, "cac start on %d"), c->control_freq_mhz);
+            LOGD(LOG_PREFIX_VIF(phy_name, vif_name, "cac start on %d"), c->control_freq_mhz);
             cs->dfs_state = OSW_CHANNEL_DFS_CAC_IN_PROGRESS;
         }
     }
@@ -268,6 +319,16 @@ end:
     FREE(vap_state);
     FREE(oper_chwidth_str);
     FREE(freq_seg0_idx_str);
+}
+
+static void
+osw_plat_logan_conf_vif_ap_bcn_int(struct osw_drv_vif_config *vif)
+{
+    struct osw_drv_vif_config_ap *ap = &vif->u.ap;
+    if (ap->beacon_interval_tu_changed == false) return;
+
+    const char *vif_name = vif->vif_name;
+    WARN_ON(strexa("mwctl", "dev", vif_name, "set", "beacon_int", strfmta("%d", ap->beacon_interval_tu)) == NULL);
 }
 
 static void
@@ -316,17 +377,34 @@ osw_plat_logan_conf_vif_ap_acl_policy(struct osw_drv_phy_config *phy,
 }
 
 static void
-osw_plat_cfg80211_conf_each_vif(struct osw_drv_phy_config *phy,
-                           struct osw_drv_vif_config *vif)
+osw_plat_logan_conf_vif_atf(struct osw_drv_phy_config *phy,
+                            struct osw_drv_vif_config *vif)
 {
+    struct osw_drv_vif_config_ap *ap = &vif->u.ap;
+    if (ap->airtime_precedence_changed)
+    {
+        osw_plat_cfg80211_mtk_atf_set_vif_precedence(phy->phy_name, vif->vif_name, ap->airtime_precedence);
+    }
+}
+
+static void
+osw_plat_cfg80211_conf_each_vif(struct osw_plat_cfg80211 *m,
+                                struct osw_drv_phy_config *phy,
+                                struct osw_drv_vif_config *vif)
+{
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy->phy_name);
+
     (void)phy;
     (void)vif;
 
     switch (vif->vif_type) {
         case OSW_VIF_AP:
-            if (osw_plat_cfg80211_has_mwctl(phy->phy_name)) {
+            if (osw_plat_cfg80211_has_mwctl(wiphy_name)) {
                 osw_plat_logan_conf_vif_ap_acl_policy(phy, vif);
                 osw_plat_logan_conf_vif_ap_acl(phy, vif);
+                osw_plat_logan_conf_vif_ap_bcn_int(vif);
+                osw_plat_logan_conf_vif_atf(phy, vif);
+                osw_plat_logan_conf_vif_mbo_oce(vif);
             }
             break;
         case OSW_VIF_AP_VLAN:
@@ -339,27 +417,43 @@ osw_plat_cfg80211_conf_each_vif(struct osw_drv_phy_config *phy,
 }
 
 static void
-osw_plat_cfg80211_conf_phy_enabled(struct osw_drv_phy_config *phy)
+osw_plat_cfg80211_conf_phy_enabled(struct osw_plat_cfg80211 *m, struct osw_drv_phy_config *phy)
 {
     if (phy->enabled_changed == false) return;
 
-    const char *radio_vif = osw_plat_cfg80211_phy_to_special_vif(phy->phy_name);
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy->phy_name);
+    const char *radio_vif = osw_plat_cfg80211_wiphy_to_special_vif(wiphy_name);
     if (radio_vif != NULL) {
         WARN_ON(os_nif_up(radio_vif, phy->enabled) == false);
     }
 }
 
 static void
-osw_plat_cfg80211_conf_each_phy(struct osw_drv_conf *drv_conf)
+osw_plat_cfg80211_conf_phy_atf_enabled(struct osw_plat_cfg80211 *m, struct osw_drv_phy_config *phy)
+{
+    if (phy->atf_enabled_changed == false) return;
+
+    const char *phy_name = phy->phy_name;
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
+    const bool atf_enabled = phy->atf_enabled;
+
+    if (osw_plat_cfg80211_has_mwctl(wiphy_name)) {
+        osw_plat_cfg80211_mtk_set_atf_enabled(phy_name, atf_enabled);
+    }
+}
+
+static void
+osw_plat_cfg80211_conf_each_phy(struct osw_plat_cfg80211 *m, struct osw_drv_conf *drv_conf)
 {
     size_t i;
     for (i = 0; i < drv_conf->n_phy_list; i++) {
         struct osw_drv_phy_config *phy = &drv_conf->phy_list[i];
-        osw_plat_cfg80211_conf_phy_enabled(phy);
+        osw_plat_cfg80211_conf_phy_enabled(m, phy);
+        osw_plat_cfg80211_conf_phy_atf_enabled(m, phy);
         size_t j;
         for (j = 0; j < phy->vif_list.count; j++) {
             struct osw_drv_vif_config *vif = &phy->vif_list.list[j];
-            osw_plat_cfg80211_conf_each_vif(phy, vif);
+            osw_plat_cfg80211_conf_each_vif(m, phy, vif);
         }
     }
 }
@@ -471,7 +565,8 @@ osw_plat_cfg80211_apply_csa(struct osw_plat_cfg80211 *m,
     for (i = 0; i < drv_conf->n_phy_list; i++) {
         struct osw_drv_phy_config *phy = &drv_conf->phy_list[i];
         const char *phy_name = phy->phy_name;
-        if (osw_plat_cfg80211_drv_id_get(phy_name) != OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI) continue;
+        const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
+        if (osw_plat_cfg80211_drv_id_get(wiphy_name) != OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI) continue;
         size_t j;
         for (j = 0; j < phy->vif_list.count; j++) {
             struct osw_drv_vif_config *vif = &phy->vif_list.list[j];
@@ -486,7 +581,7 @@ osw_plat_cfg80211_apply_csa(struct osw_plat_cfg80211 *m,
              * reference commands:
              * mwctl phy <phyname> set channel [{num=<channel>|freq=<freq>}] [bw=<20|40|80|160|320>] [ext_chan=<below|above>] [ht_coex=<0|1>]
              * mwctl phy <phyname> set channel [bw=<20|40|80|160|320>] */
-            WARN_ON(strexa("mwctl", "phy", phy_name, "set", "channel",
+            WARN_ON(strexa("mwctl", "phy", wiphy_name, "set", "channel",
                     strfmta("freq=%d", c->control_freq_mhz),
                     strfmta("bw=%s", osw_channel_width_to_str(c->width)),
                     osw_plat_mtk_ext_chan_str(c)
@@ -506,26 +601,24 @@ osw_plat_cfg80211_pre_request_config_cb(
     osw_plat_cfg80211_apply_csa(m, drv_conf);
 
     osw_plat_cfg80211_conf_disable_phys(drv_conf);
-    osw_plat_cfg80211_conf_each_phy(drv_conf);
+    osw_plat_cfg80211_conf_each_phy(m, drv_conf);
     osw_plat_cfg80211_conf_enable_phys(drv_conf);
 
 }
 
 static bool
-osw_plat_cfg80211_needs_scan_trigger(const char *phy_name)
+osw_plat_cfg80211_needs_scan_dump(const char *wiphy_name)
 {
-    switch (osw_plat_cfg80211_drv_id_get(phy_name)) {
+    switch (osw_plat_cfg80211_drv_id_get(wiphy_name)) {
         case OSW_PLAT_CFG80211_DRV_ID_UNKNOWN:
             return false;
         case OSW_PLAT_CFG80211_DRV_ID_MT76:
             return false; /* maybe it does? not tested */
         case OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI:
-            /* FIXME: This is a temporary workaround
-             * probably. The driver does introduce packet
-             * drops and beacon loss even for on-chan scan
-             * triggers. This is not production viable, but
-             * good enough for bring up and testing eg.
-             * reporting paths themselves.
+            /* The driver supports scan dump via vendor command
+             * as the only viable method to get scan results since
+             * triggering an active scan causes packet drops and
+             * beacon loss.
              */
             return true;
     }
@@ -553,76 +646,134 @@ osw_plat_cfg80211_pre_request_stats_bss_scan_each_vif(
     }
 }
 
-static uint32_t
-osw_plat_cfg80211_vif_get_oper_freq(const char *vif_name)
+static int
+osw_plat_cfg80211_get_freq_mhz(const uint32_t channel, const char *phy_name)
 {
-    const struct osw_state_vif_info *info = osw_state_vif_lookup_by_vif_name(vif_name);
-    if (info != NULL) {
-        return (osw_drv_vif_get_channel(info->drv_state)
-                ?: osw_channel_none())->control_freq_mhz;
+    const struct osw_state_phy_info *phy_info = osw_state_phy_lookup(phy_name);
+    if (phy_info && phy_info->drv_state) {
+        /* Try to find this channel in the phy's supported channels */
+        const struct osw_drv_phy_state *phy_state = phy_info->drv_state;
+        for (size_t i = 0; i < phy_state->n_channel_states; i++) {
+            const struct osw_channel_state *cs = &phy_state->channel_states[i];
+            const struct osw_channel *c = &cs->channel;
+            /* Check if this channel matches by trying to convert using the band from this channel */
+            const uint32_t ch = osw_freq_to_chan(c->control_freq_mhz);
+            if (ch == channel) return c->control_freq_mhz;
+        }
     }
     return 0;
 }
 
-static bool
-osw_plat_cfg80211_nl_cmd_blocking(struct nl_msg **msg)
+static uint32_t
+osw_plat_cfg80211_mtk_decode_chan_width(const char *bw_str)
 {
-    cr_nl_cmd_t *cmd = cr_nl_cmd(NULL, NETLINK_GENERIC, *msg);
-    *msg = NULL; /* msg is owned by cmd now */
-    while (cr_nl_cmd_run(cmd) == false) {}
-    {
-        char buf[1024];
-        cr_nl_cmd_log(cmd, buf, sizeof(buf));
-        LOGT(LOG_PREFIX("%s", buf));
-    }
-    const bool ok = cr_nl_cmd_is_ok(cmd);
-    cr_nl_cmd_drop(&cmd);
-    return ok;
-}
+    if (bw_str == NULL) return 0;
 
-static struct nl_msg *
-osw_plat_cfg80211_trigger_on_chan_scan_build(
-        struct nl_80211 *nl,
-        const struct nl_80211_phy *phy,
-        const struct nl_80211_vif *vif)
-{
-    const char *phy_name = phy->name;
-    const char *vif_name = vif->name;
+    // Parse the bandwidth from string (e.g., "20M" -> 20)
+    if (strncmp(bw_str, "20M", 3) == 0) return 20;
+    else if (strncmp(bw_str, "40M", 3) == 0) return 40;
+    else if (strncmp(bw_str, "80M", 3) == 0) return 80;
+    else if (strncmp(bw_str, "160M", 4) == 0) return 160;
+    else if (strncmp(bw_str, "320M", 4) == 0) return 320;
 
-    const uint32_t freq = osw_plat_cfg80211_vif_get_oper_freq(vif_name);
-    if (freq == 0) return NULL;
-
-    struct nl_msg *freqs = nlmsg_alloc();
-    if (WARN_ON(freqs == NULL)) return NULL;
-
-    int err = 0;
-    struct nl_msg *msg = nl_80211_alloc_trigger_scan(nl, vif->ifindex);
-    if (WARN_ON(msg == NULL)) goto cleanup;
-
-    err |= nla_put_u32(freqs, 0, freq);
-    err |= nla_put_nested(msg, NL80211_ATTR_SCAN_FREQUENCIES, freqs);
-    freqs = NULL; /* freqs owned by msg now */
-    if (WARN_ON(err != 0)) goto cleanup;
-
-    LOGI(LOG_PREFIX_VIF(phy_name, vif_name, "stats: trigger scan on %"PRIu32" expect tx/rx hiccups", freq));
-
-    return msg;
-
-cleanup:
-    if (msg != NULL) nlmsg_free(msg);
-    if (freqs != NULL) nlmsg_free(freqs);
-    return NULL;
+    return 0;
 }
 
 static void
-osw_plat_cfg80211_trigger_on_chan_scan(
+osw_plat_cfg80211_report_bss(
         struct nl_80211 *nl,
         const struct nl_80211_phy *phy,
-        const struct nl_80211_vif *vif)
+        const struct nl_80211_vif *vif,
+        struct osw_plat_cfg80211 *m)
 {
-    struct nl_msg *msg = osw_plat_cfg80211_trigger_on_chan_scan_build(nl, phy, vif);
-    if (msg == NULL) return;
-    WARN_ON(osw_plat_cfg80211_nl_cmd_blocking(&msg) == false);
+    const char *wiphy_name = phy->name;
+
+    switch (osw_plat_cfg80211_drv_id_get(wiphy_name)) {
+        case OSW_PLAT_CFG80211_DRV_ID_UNKNOWN:
+            return;
+        case OSW_PLAT_CFG80211_DRV_ID_MT76:
+            return;
+        case OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI:
+            /* continue in the function body */
+            break;
+    }
+
+    /* Currently the mtk-wifi driver does not support
+     * single-wiphy multi-radio. If it does, it will require
+     * extra logic here.
+     *
+     * The scan results might need weeding out entries from
+     * "sibling radios" to satisfy osw phy=radio=band
+     * mapping. See osw_drv_nl80211 itself for an example
+     * how this could look like.
+     */
+    const bool multi_radio = phy->num_radios > 1;
+    if (WARN_ON(multi_radio)) {
+        return;
+    }
+
+    const char *phy_name = wiphy_name; /* this is fine because multi_radio == false */
+    const char *vif_name = vif->name;
+
+    struct osw_drv *drv = m->drv_nl80211;
+    if (drv == NULL) return;
+
+    mtk_scan_dump_req_frm_fetcher_t *f = mtk_scan_dump_req_frm_fetcher(NULL, vif_name);
+    while (mtk_scan_dump_req_frm_fetcher_run(f) == false) {}
+
+    uint32_t bss_count = mtk_scan_dump_req_frm_fetcher_bss_count(f);
+    LOGT(LOG_PREFIX_VIF(phy_name, vif_name, "report bss: bss_count=%u", bss_count));
+    for (uint32_t i = 0; i < bss_count; i++) {
+        const os_macaddr_t bssid_raw = mtk_scan_dump_req_frm_fetcher_bssid(f, i);
+        struct osw_hwaddr bssid;
+        memcpy(bssid.octet, bssid_raw.addr, sizeof(bssid.octet));
+        const char *ssid = mtk_scan_dump_req_frm_fetcher_ssid(f, i);
+        const uint8_t ssid_len = mtk_scan_dump_req_frm_fetcher_ssid_len(f, i);
+        const uint32_t channel = mtk_scan_dump_req_frm_fetcher_channel(f, i);
+        const int freq_mhz = osw_plat_cfg80211_get_freq_mhz(channel, phy_name);
+        const char *chan_width_str = mtk_scan_dump_req_frm_fetcher_chan_width_str(f, i);
+        const uint32_t chan_width_mhz = osw_plat_cfg80211_mtk_decode_chan_width(chan_width_str);
+        const int32_t rssi_dbm = mtk_scan_dump_req_frm_fetcher_rssi_dbm(f, i);
+        const int32_t noise_dbm = osw_channel_nf_20mhz_fixup(0);
+        const uint32_t snr_db = (rssi_dbm >= noise_dbm ? (rssi_dbm - noise_dbm) : 0);
+        const uint8_t *beacon_ies = mtk_scan_dump_req_frm_fetcher_beacon_ies(f, i);
+        const uint32_t beacon_ies_len = mtk_scan_dump_req_frm_fetcher_beacon_ies_len(f, i);
+
+        /* Create tlv and report it */
+        struct osw_tlv t;
+        MEMZERO(t);
+
+        const size_t off = osw_tlv_put_nested(&t, OSW_STATS_BSS_SCAN);
+        osw_tlv_put_string(&t, OSW_STATS_BSS_SCAN_PHY_NAME, phy_name);
+        osw_tlv_put_hwaddr(&t, OSW_STATS_BSS_SCAN_MAC_ADDRESS, &bssid);
+        osw_tlv_put_u32(&t, OSW_STATS_BSS_SCAN_FREQ_MHZ, freq_mhz);
+        if (ssid) osw_tlv_put_buf(&t, OSW_STATS_BSS_SCAN_SSID, ssid, ssid_len);
+        if (chan_width_str) osw_tlv_put_u32(&t, OSW_STATS_BSS_SCAN_WIDTH_MHZ, chan_width_mhz);
+        osw_tlv_put_u32(&t, OSW_STATS_BSS_SCAN_SNR_DB, snr_db);
+        if (beacon_ies) osw_tlv_put_buf(&t, OSW_STATS_BSS_SCAN_IES, beacon_ies, beacon_ies_len);
+        osw_tlv_end_nested(&t, off);
+
+        osw_drv_report_stats(drv, &t);
+        osw_tlv_fini(&t);
+
+        LOGT(LOG_PREFIX_VIF(
+                phy_name,
+                vif_name,
+                "report bss:"
+                " bssid=" OSW_HWADDR_FMT
+                " ssid=%s"
+                " freq_mhz=%dMHz"
+                " chan_width_mhz=%dMHz"
+                " snr=%ddB"
+                " beacon_ies_len=%d",
+                OSW_HWADDR_ARG(&bssid),
+                ssid ? ssid : "<null>",
+                freq_mhz,
+                chan_width_mhz,
+                snr_db,
+                beacon_ies_len));
+    }
+    mtk_scan_dump_req_frm_fetcher_drop(&f);
 }
 
 static void
@@ -630,9 +781,10 @@ osw_plat_cfg80211_pre_request_stats_bss_scan_each_phy(
         const struct nl_80211_phy *phy,
         void *priv)
 {
-    struct nl_80211 *nl = priv;
+    struct osw_plat_cfg80211 *m = priv;
+    struct nl_80211 *nl = m->nl_ops->get_nl_80211_fn(m->nl_ops);
 
-    if (osw_plat_cfg80211_needs_scan_trigger(phy->name)) {
+    if (osw_plat_cfg80211_needs_scan_dump(phy->name)) {
         struct osw_plat_cfg80211_find_up_vif result = {
             .nl = nl,
             .vif = NULL, /* borrowed ref */
@@ -643,7 +795,7 @@ osw_plat_cfg80211_pre_request_stats_bss_scan_each_phy(
                 osw_plat_cfg80211_pre_request_stats_bss_scan_each_vif, &result);
 
         if (result.vif != NULL) {
-            osw_plat_cfg80211_trigger_on_chan_scan(nl, phy, result.vif);
+            osw_plat_cfg80211_report_bss(nl, phy, result.vif, m);
         }
     }
 }
@@ -655,7 +807,7 @@ osw_plat_cfg80211_pre_request_stats_bss_scan(struct osw_plat_cfg80211 *m)
     nl_80211_phy_each(
             nl,
             osw_plat_cfg80211_pre_request_stats_bss_scan_each_phy,
-            nl);
+            m);
 }
 
 static void
@@ -721,8 +873,10 @@ osw_plat_cfg80211_phy_added_cb(
         struct osw_state_observer *obs,
         const struct osw_state_phy_info *phy)
 {
+    struct osw_plat_cfg80211 *m = container_of(obs, struct osw_plat_cfg80211, state_obs);
     const char *phy_name = phy->phy_name;
-    LOGI(LOG_PREFIX_PHY(phy_name, "drv_id: %s", osw_plat_cfg80211_drv_id_to_cstr(osw_plat_cfg80211_drv_id_get(phy_name))));
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
+    LOGI(LOG_PREFIX_PHY(phy_name, "drv_id: %s", osw_plat_cfg80211_drv_id_to_cstr(osw_plat_cfg80211_drv_id_get(wiphy_name))));
 }
 
 static void
@@ -738,13 +892,80 @@ osw_plat_cfg80211_init(struct osw_plat_cfg80211 *m)
 }
 
 static void
-osw_plat_cfg80211_fix_phy_state_enabled(const char *phy_name, struct osw_drv_phy_state *state)
+osw_plat_cfg80211_fix_phy_state_enabled(struct osw_plat_cfg80211 *m,
+                                        const char *phy_name,
+                                        struct osw_drv_phy_state *state)
 {
-    const char *radio_vif = osw_plat_cfg80211_phy_to_special_vif(phy_name);
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
+    const char *radio_vif = osw_plat_cfg80211_wiphy_to_special_vif(wiphy_name);
     if (radio_vif != NULL) {
         bool up = false;
         const bool ok = os_nif_is_up(radio_vif, &up);
         state->enabled = (ok && up);
+    }
+}
+
+struct osw_plat_cfg80211_update_dfs_context {
+    struct osw_drv_phy_state *state;
+    const struct nl_80211_phy *phy;
+    const char *phy_name;
+    int radio_index;
+};
+
+static void
+osw_plat_cfg80211_update_dfs_status_cb(const struct nl_80211_vif *vif, void *priv)
+{
+    struct osw_plat_cfg80211_update_dfs_context *ctx = priv;
+    const struct nl_80211_phy *phy = ctx->phy;
+    const bool multi_radio = phy->num_radios > 1;
+    if (multi_radio) {
+        if (WARN_ON(ctx->radio_index < 0)) return;
+
+        const int vif_radio_mask = vif->radio_mask;
+        const int vif_radios = __builtin_popcount(vif_radio_mask);
+        if (WARN_ON(vif_radios != 1)) return;
+
+        const int phy_radio_mask = 1 << ctx->radio_index;
+        const bool vif_on_other_radio = (vif_radio_mask & phy_radio_mask) == 0;
+        if (vif_on_other_radio) return;
+
+        /* The VIF in question is bound to a single Radio,
+         * and it matches the Radio we're iterating against
+         * now.
+         */
+    }
+
+    const char *phy_name = ctx->phy_name;
+    const char *vif_name = vif->name;
+    struct osw_drv_phy_state *state = ctx->state;
+
+    osw_plat_cfg80211_update_dfs_status(phy_name, vif_name, state);
+}
+
+static void
+osw_plat_cfg80211_fix_phy_state_atf_enabled(struct osw_plat_cfg80211 *m, const char *phy_name, struct osw_drv_phy_state *state)
+{
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
+
+    if (osw_plat_cfg80211_has_mwctl(wiphy_name)) {
+        state->atf_enabled = osw_plat_cfg80211_mtk_get_atf_enabled(phy_name);
+    }
+}
+
+static bool
+osw_plat_cfg80211_binary_has_keyword(const char *binary, const char *keyword)
+{
+    const char *path = strexa("which", binary);
+    if (WARN_ON(path == NULL)) return false;
+    return (strexa("grep", "-qF", keyword, path) != NULL);
+}
+
+static void
+osw_plat_cfg80211_fix_phy_rsno(const struct osw_plat_cfg80211 *m,
+                               struct osw_drv_phy_state *state)
+{
+    if (m->rsno_supported) {
+        state->rsno_supported = true;
     }
 }
 
@@ -754,18 +975,28 @@ osw_plat_cfg80211_fix_phy_state_cb(struct osw_drv_nl80211_hook *hook,
                                    struct osw_drv_phy_state *state,
                                    void *priv)
 {
-    char vif_list[512];
-    char *vif, *p = vif_list;
+    struct osw_plat_cfg80211 *m = priv;
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
+    const int radio_index = osw_plat_cfg80211_phy_name_to_radio_index(m, phy_name);
 
-    if (osw_plat_cfg80211_drv_id_is_unknown(phy_name)) return;
+    if (osw_plat_cfg80211_drv_id_is_unknown(wiphy_name)) return;
 
-    if (!util_wifi_get_phy_all_vifs(phy_name, vif_list, sizeof(vif_list))) {
-        while ((vif = strsep(&p, " "))) {
-                osw_plat_cfg80211_update_dfs_status(phy_name, vif, state);
-        }
+    struct nl_80211 *nl = m->nl_ops->get_nl_80211_fn(m->nl_ops);
+    const struct nl_80211_phy *phy = nl_80211_phy_by_name(nl, wiphy_name);
+    if (nl != NULL && phy != NULL) {
+        struct osw_plat_cfg80211_update_dfs_context ctx = {
+            .state = state,
+            .phy_name = phy_name,
+            .phy = phy,
+            .radio_index = radio_index,
+        };
+        nl_80211_vif_each(nl,
+                          &phy->wiphy,
+                          osw_plat_cfg80211_update_dfs_status_cb,
+                          &ctx);
     }
 
-    /* WR: MT76 doesn't support RFKILL, the RFKILL from cloud 
+    /* WR: MT76 doesn't support RFKILL, the RFKILL from cloud
      * also remove all the VIFs which means radio disabled can
      * be dummy, copy phy_conf->enabled to state.
      */
@@ -775,19 +1006,23 @@ osw_plat_cfg80211_fix_phy_state_cb(struct osw_drv_nl80211_hook *hook,
     if (phy_enabled)
         state->enabled = *phy_enabled;
 
-    osw_plat_cfg80211_fix_phy_state_enabled(phy_name, state);
+    osw_plat_cfg80211_fix_phy_state_enabled(m, phy_name, state);
+    osw_plat_cfg80211_fix_phy_state_atf_enabled(m, phy_name, state);
+    osw_plat_cfg80211_fix_phy_rsno(m, state);
 }
 
 static void
-osw_plat_cfg80211_fix_vif_ap_vlan_addrs(const char *phy_name,
-                                   const char *vif_name,
-                                   struct osw_drv_vif_state *state)
+osw_plat_cfg80211_fix_vif_ap_vlan_addrs(struct osw_plat_cfg80211 *m,
+                                        const char *phy_name,
+                                        const char *vif_name,
+                                        struct osw_drv_vif_state *state)
 {
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
     char *stalist = strexa("iwinfo", vif_name, "assoclist");
     char *line;
     const char *macstr;
 
-    if (osw_plat_cfg80211_drv_id_is_unknown(phy_name)) return;
+    if (osw_plat_cfg80211_drv_id_is_unknown(wiphy_name)) return;
 
     while ((line = strsep(&stalist, "\r\n"))) {
         if (line[0] == ' ')
@@ -903,6 +1138,14 @@ osw_plat_cfg80211_mtk_fix_ap_mld_addr(
     mtk_ap_mld_info_fetcher_drop(&f);
 }
 
+static void osw_plat_logan_fix_vif_airtime_precedence(const char *phy_name,
+                                                      const char *vif_name,
+                                                      struct osw_drv_vif_state *state)
+{
+    enum osw_airtime_precedence precedence = osw_plat_cfg80211_mtk_atf_get_vif_precedence(phy_name, vif_name);
+    state->u.ap.airtime_precedence = precedence;
+}
+
 static void
 osw_plat_cfg80211_fix_vif_state_cb(
         struct osw_drv_nl80211_hook *hook,
@@ -911,23 +1154,27 @@ osw_plat_cfg80211_fix_vif_state_cb(
         struct osw_drv_vif_state *state,
         void *priv)
 {
+    struct osw_plat_cfg80211 *m = priv;
     struct osw_drv_vif_sta_network *snet;
     struct osw_drv_vif_state_sta *ssta = &state->u.sta;
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
 
-    if (osw_plat_cfg80211_drv_id_is_unknown(phy_name)) return;
+    if (osw_plat_cfg80211_drv_id_is_unknown(wiphy_name)) return;
 
     switch (state->vif_type) {
         case OSW_VIF_UNDEFINED:
             break;
         case OSW_VIF_AP:
-            if (osw_plat_cfg80211_has_mwctl(phy_name)) {
+            if (osw_plat_cfg80211_has_mwctl(wiphy_name)) {
                 osw_plat_logan_fix_vif_ap_acl_policy(phy_name, vif_name, state);
                 osw_plat_logan_fix_vif_ap_acl(phy_name, vif_name, state);
+                osw_plat_logan_fix_vif_airtime_precedence(phy_name, vif_name, state);
+                osw_plat_logan_fix_vif_mbo_oce(vif_name, state);
             }
             osw_plat_cfg80211_mtk_fix_ap_mld_addr(phy_name, vif_name, state);
             break;
         case OSW_VIF_AP_VLAN:
-            osw_plat_cfg80211_fix_vif_ap_vlan_addrs(phy_name, vif_name, state);
+            osw_plat_cfg80211_fix_vif_ap_vlan_addrs(m, phy_name, vif_name, state);
             break;
         case OSW_VIF_STA:
             if (ssta->link.status == OSW_DRV_VIF_STATE_STA_LINK_CONNECTED) {
@@ -1081,7 +1328,8 @@ osw_plat_cfg80211_hostap_conf_mutate_cb(
         struct osw_hostap_conf_ap_config *hapd_conf,
         void *priv)
 {
-    if (osw_plat_cfg80211_drv_id_is_unknown(phy_name)) return;
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(priv, phy_name);
+    if (osw_plat_cfg80211_drv_id_is_unknown(wiphy_name)) return;
 
     struct osw_drv_phy_config *phy_conf = osw_plat_cfg80211_drv_conf_lookup_phy_config(phy_name, drv_conf);
     struct osw_drv_vif_config_ap *ap_conf = osw_plat_cfg80211_phy_conf_lookup_ap_config(vif_name, phy_conf);
@@ -1093,7 +1341,7 @@ osw_plat_cfg80211_hostap_conf_mutate_cb(
     OSW_HOSTAP_CONF_SET_VAL(hapd_conf->noscan, 1);
     OSW_HOSTAP_CONF_SET_VAL(hapd_conf->use_driver_iface_addr, 1);
 
-    if (osw_plat_cfg80211_drv_id_get(phy_name) == OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI) {
+    if (osw_plat_cfg80211_drv_id_get(wiphy_name) == OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI) {
         /* HW sends probe response with mtk wifi driver */
         OSW_HOSTAP_CONF_SET_VAL(hapd_conf->send_probe_response, 0);
     } else {
@@ -1102,8 +1350,24 @@ osw_plat_cfg80211_hostap_conf_mutate_cb(
 
     osw_plat_cfg80211_ap_conf_mutate_mcast2ucast(ap_conf, hapd_conf);
 
-    if (osw_plat_cfg80211_drv_id_get(phy_name) == OSW_PLAT_CFG80211_DRV_ID_MT76) {
+    if (osw_plat_cfg80211_drv_id_get(wiphy_name) == OSW_PLAT_CFG80211_DRV_ID_MT76) {
         osw_plat_cfg80211_ap_conf_mutate_mtk(ap_conf, hapd_conf);
+    }
+}
+
+static void
+osw_plat_cfg80211_sta_conf_mutate_cb(
+        struct osw_hostap_hook *hook,
+        const char *phy_name,
+        const char *vif_name,
+        struct osw_drv_conf *drv_conf,
+        struct osw_hostap_conf_sta_config *wpas_conf,
+        void *priv)
+{
+    struct osw_plat_cfg80211 *m = priv;
+
+    if (m->wpas_has_rsn_overriding == false) {
+        OSW_HOSTAP_CONF_UNSET(wpas_conf->global.rsn_overriding);
     }
 }
 
@@ -1154,8 +1418,9 @@ osw_plat_cfg80211_hostap_event_cb(
 {
     struct osw_plat_cfg80211 *m = priv;
     struct osw_drv *drv = m->drv_nl80211;
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
     if (drv == NULL) return;
-    if (osw_plat_cfg80211_drv_id_is_unknown(phy_name)) return;
+    if (osw_plat_cfg80211_drv_id_is_unknown(wiphy_name)) return;
 
     char buf[1024];
     STRSCPY_WARN(buf, msg);
@@ -1205,13 +1470,143 @@ osw_plat_cfg80211_hostap_event_cb(
     }
 }
 
+static const char *osw_plat_cfg80211_mtk_vendor_csa_type_string(enum mtk_vendor_events e)
+{
+    switch (e) {
+        case MTK_VENDOR_EVENT_CH_SWITCH_STARTED:
+            return "csa started";
+        case MTK_VENDOR_EVENT_CH_SWITCH:
+            return "csa notify";
+        default:
+            return NULL;
+    }
+
+}
+static const char *osw_plat_cfg80211_mtk_vendor_csa_fixup_vif_name(const char *vif_name)
+{
+    /* OSW drv accepts csa only from station interface
+     * replace first interface to station interface name
+     * MTK driver does not deliver csa started for station interface */
+    if (vif_name == NULL) return NULL;
+
+    if (strcmp(vif_name, "ra0") == 0)
+        return "apcli0";
+    if (strcmp(vif_name, "rai0") == 0)
+        return "apclii0";
+    if (strcmp(vif_name, "rax0") == 0)
+        return "apclix0";
+
+    return NULL;
+}
+
+static void osw_plat_cfg80211_mtk_vendor_event_handle(struct osw_drv *drv,
+    struct osw_plat_cfg80211 *m,
+    const char *phy_name,
+    const char *vif_name,
+    struct nlattr *nla_vendor_id,
+    struct nlattr *nla_vendor_subcmd,
+    struct nlattr *nla_vendor_data)
+{
+    const char *wiphy_name = osw_plat_cfg80211_phy_name_to_wiphy_name(m, phy_name);
+
+    if (osw_plat_cfg80211_drv_id_get(wiphy_name) != OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI) return;
+
+    const char *sta_name = osw_plat_cfg80211_mtk_vendor_csa_fixup_vif_name(vif_name);
+    if (!sta_name) return;
+
+    const struct osw_state_vif_info *info = osw_state_vif_lookup_by_vif_name(sta_name);
+    if (!(info && info->drv_state->vif_type == OSW_VIF_STA && info->drv_state->u.sta.link.status == OSW_DRV_VIF_STATE_STA_LINK_CONNECTED))
+        return;
+
+    enum mtk_vendor_events event = mtk_event_vendor_command_decode(nla_vendor_id, nla_vendor_subcmd);
+    struct mtk_vendor_channel mtk_c = {0};
+    bool ok;
+
+    switch (event) {
+        case MTK_VENDOR_EVENT_CH_SWITCH_STARTED:
+        case MTK_VENDOR_EVENT_CH_SWITCH:
+            ok = mtk_vendor_event_parse_channel(nla_vendor_data, &mtk_c);
+            if (!ok) return;
+
+            /* FIXME: Currently we parse only what is critical for fixing radio config
+             * it would be good to parse more informations */
+            struct osw_channel c = {.control_freq_mhz = mtk_c.freq_mhz, .center_freq0_mhz = mtk_c.center1, .center_freq1_mhz = mtk_c.center2 };
+
+            LOGI(LOG_PREFIX_VIF(phy_name, vif_name, " received %s to " OSW_CHANNEL_FMT " cs%" PRIu32 " %s",
+                    osw_plat_cfg80211_mtk_vendor_csa_type_string(event),
+                    OSW_CHANNEL_ARG(&c),
+                    mtk_c.cs_count,
+                    mtk_c.block_tx ? "tx blocked" : "tx allowed"));
+
+            if (event == MTK_VENDOR_EVENT_CH_SWITCH_STARTED)
+                osw_drv_report_vif_channel_change_advertised(drv, phy_name, sta_name, &c);
+            else
+                osw_drv_report_vif_channel_change_started(drv, phy_name, sta_name, &c);
+
+            return;
+        case MTK_VENDOR_EVENT_UNSUPPORTED:
+            LOGD(LOG_PREFIX_VIF(phy_name, vif_name, " received unknown mtk vendor event"));
+            return;
+    }
+}
+
+void
+osw_plat_cfg80211_nl_conn_event_cb(struct nl_conn_subscription *sub,
+                                   struct nl_msg *msg,
+                                   void *priv)
+{
+    const uint8_t cmd = genlmsg_hdr(nlmsg_hdr(msg))->cmd;
+    struct nlattr *tb[NL80211_ATTR_MAX + 1];
+    const int err = genlmsg_parse(nlmsg_hdr(msg), 0, tb, NL80211_ATTR_MAX, NULL);
+    if (err) return;
+
+    struct osw_plat_cfg80211 *m = priv;
+    struct osw_drv *drv = m->drv_nl80211;
+    struct osw_drv_nl80211_ops *nl_ops = m->nl_ops;
+    struct nl_80211 *nl = nl_ops->get_nl_80211_fn(nl_ops);
+    const struct nl_80211_phy *phy_info = nl_80211_phy_by_nla(nl, tb);
+    const struct nl_80211_vif *vif_info = nl_80211_vif_by_nla(nl, tb);
+    const char *wiphy_name = phy_info ? phy_info->name : NULL;
+    const bool multi_radio = (phy_info && phy_info->num_radios > 1);
+    const char *vif_name = vif_info ? vif_info->name : NULL;
+    const char *phy_name = multi_radio
+                         ? nl_ops->get_phy_name_from_vif_name_fn(nl_ops, vif_name)
+                         : wiphy_name;
+
+    /* FIXME: This will need some case-by-case fixes for
+     * wiphy-only events that need to be represented, and
+     * handled, by the OSW.
+     */
+    if (phy_name == NULL) {
+        LOGI(LOG_PREFIX("multi-radio: received nl80211 event (cmd=%u) but can't infer osw phy, fixme!", cmd));
+        return;
+    }
+
+    struct nlattr *vendor_id = tb[NL80211_ATTR_VENDOR_ID];
+    struct nlattr *vendor_subcmd = tb[NL80211_ATTR_VENDOR_SUBCMD];
+    struct nlattr *vendor_data = tb[NL80211_ATTR_VENDOR_DATA];
+
+    switch (cmd) {
+        case NL80211_CMD_VENDOR:
+            LOGT(LOG_PREFIX_VIF(wiphy_name, vif_name, "received nl80211 vendor event"));
+            osw_plat_cfg80211_mtk_vendor_event_handle(drv,
+                             m,
+                             wiphy_name,
+                             vif_name,
+                             vendor_id,
+                             vendor_subcmd,
+                             vendor_data);
+            return;
+    }
+}
+
 static void
 osw_plat_cfg80211_start(struct osw_plat_cfg80211 *m)
 {
     if (osw_plat_cfg80211_is_disabled()) return;
 
     static const struct osw_drv_nl80211_hook_ops nl_hook_ops = {
-        .fix_phy_state_fn = osw_plat_cfg80211_fix_phy_state_cb,        
+        .fix_phy_state_fn = osw_plat_cfg80211_fix_phy_state_cb,
         .fix_vif_state_fn = osw_plat_cfg80211_fix_vif_state_cb,
         .fix_sta_state_fn = osw_plat_cfg80211_fix_sta_state_cb,
         .pre_request_config_fn = osw_plat_cfg80211_pre_request_config_cb,
@@ -1220,8 +1615,21 @@ osw_plat_cfg80211_start(struct osw_plat_cfg80211 *m)
 
     static const struct osw_hostap_hook_ops hapd_hook_ops = {
         .ap_conf_mutate_fn = osw_plat_cfg80211_hostap_conf_mutate_cb,
+        .sta_conf_mutate_fn = osw_plat_cfg80211_sta_conf_mutate_cb,
         .event_fn = osw_plat_cfg80211_hostap_event_cb,
     };
+
+    /* RSNO (RSN Overriding / WPA3-compat) capability detection for MTK.
+     * The generic core probe greps wpa_supplicant for the 'rsn_overriding'
+     * config token, which this fork does not expose even though the RSNO engine
+     * is present and always-on. Detect the engine via a string it does carry,
+     * and separately whether the config token is parseable (used later to decide
+     * if the STA 'rsn_overriding' line must be stripped).
+     */
+    m->rsno_supported = osw_plat_cfg80211_binary_has_keyword("wpa_supplicant", "RSNE Override");
+    m->wpas_has_rsn_overriding = osw_plat_cfg80211_binary_has_keyword("wpa_supplicant", "rsn_overriding");
+    LOGI(LOG_PREFIX("rsno: detection: rsno_supported=%d wpas_has_rsn_overriding=%d",
+                    m->rsno_supported, m->wpas_has_rsn_overriding));
 
     struct ev_loop *loop = OSW_MODULE_LOAD(osw_ev);
     if (loop == NULL) return;
@@ -1237,6 +1645,14 @@ osw_plat_cfg80211_start(struct osw_plat_cfg80211 *m)
     if (WARN_ON(m->hostap_hook == NULL)) return;
 
     osw_state_register_observer(&m->state_obs);
+
+    struct osw_drv_nl80211_ops *nl_ops = m->nl_ops;
+    struct nl_80211 *nl = nl_ops->get_nl_80211_fn(nl_ops);
+    m->nl_conn = nl_80211_get_conn(nl);
+    m->nl_conn_sub = nl_conn_subscription_alloc();
+    if (WARN_ON(m->nl_conn_sub == NULL)) return;
+    nl_conn_subscription_set_event_fn(m->nl_conn_sub, osw_plat_cfg80211_nl_conn_event_cb, m);
+    nl_conn_subscription_start(m->nl_conn_sub, m->nl_conn);
 }
 
 static struct osw_plat_cfg80211 g_osw_plat_cfg80211;

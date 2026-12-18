@@ -34,16 +34,85 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <stdint.h>
 
 #include "hw_acc.h"
+#include "hw_acc_helpers.h"
 #include "os.h"
 #include "log.h"
 #include "os_util.h"
 #include "kconfig.h"
+#include "osn_types.h"
 
 #define MODULE_ID LOG_MODULE_ID_TARGET
 
-bool hw_acc_flush(struct hw_acc_flush_flow_t *flow)
+bool hw_acc_flush_flow_per_tuple(struct hw_acc_flush_flow_t *flow)
 {
+#if defined(CONFIG_PLATFORM_IS_MTK) && defined(CONFIG_MTK_HW_ACC_HNAT)
+/**
+ * For platforms using HNAT (like MTK's Jaguar)
+ * Usage: echo [type] [option] > /sys/kernel/debug/hnat/hnat_entry
+ * Commands:   [type] [option]
+ *               11  <proto> <ip> <port> <ip> <port>      Delete all PPEs foe entry of assinged 5-tuple(DL and UL)
+ */
+    char cmd[256] = {0};
+
+    if (flow->ip_version == 4) {
+        struct osn_ip_addr src_addr = {0};
+        struct osn_ip_addr dst_addr = {0};
+        /* Set prefix to -1, otherwise it gets appended to the IP address */
+        src_addr.ia_prefix = -1;
+        dst_addr.ia_prefix = -1;
+
+        memcpy(&src_addr.ia_addr.s_addr, flow->src_ip, 4);
+        memcpy(&dst_addr.ia_addr.s_addr, flow->dst_ip, 4);
+
+        snprintf(cmd, sizeof(cmd), "11 %u "PRI_osn_ip_addr" %hu "PRI_osn_ip_addr" %hu\n", flow->protocol,
+            FMT_osn_ip_addr(src_addr), flow->src_port,
+            FMT_osn_ip_addr(dst_addr), flow->dst_port);
+    } else {
+        struct osn_ip6_addr src_addr = {0};
+        struct osn_ip6_addr dst_addr = {0};
+        /* Set prefix to -1, otherwise it gets appended to the IPv6 address */
+        src_addr.ia6_prefix = -1;
+        dst_addr.ia6_prefix = -1;
+
+        memcpy(src_addr.ia6_addr.s6_addr, flow->src_ip, 16);
+        memcpy(dst_addr.ia6_addr.s6_addr, flow->dst_ip, 16);
+
+        snprintf(cmd, sizeof(cmd), "11 %u "PRI_osn_ip6_addr" %hu "PRI_osn_ip6_addr" %hu\n", flow->protocol,
+            FMT_osn_ip6_addr(src_addr), flow->src_port,
+            FMT_osn_ip6_addr(dst_addr), flow->dst_port);
+    }
+
+    if (file_put(CONFIG_MTK_HW_ACC_HNAT_FLUSH_PATH, cmd) == -1)
+    {
+        LOGW("hw_acc: hw_acc_flush failed for cmd: '%s'", cmd);
+        return false;
+    }
+#else
     LOGE("hw_acc: hw_acc_flush N/A");
+#endif //CONFIG_PLATFORM_IS_MTK && defined(CONFIG_MTK_HW_ACC_HNAT)
+    return true;
+}
+
+bool hw_acc_flush_flow_per_connection(struct hw_acc_flush_flow_t *flow)
+{
+    struct hw_acc_flush_flow_t original;
+    struct hw_acc_flush_flow_t reply;
+
+    if (hw_acc_lookup_ct_entry(flow, &original, &reply))
+    {
+        /* Flush using ct entry info */
+        hw_acc_flush_flow_per_tuple(&original);
+        hw_acc_flush_flow_per_tuple(&reply);
+    }
+    else
+    {
+        /* Naive flush (swap reply direction tuple) */
+        struct hw_acc_flush_flow_t reverse;
+        hw_acc_reverse_flush_flow(&reverse, flow);
+        hw_acc_flush_flow_per_tuple(flow);
+        hw_acc_flush_flow_per_tuple(&reverse);
+    }
+
     return true;
 }
 
@@ -147,4 +216,17 @@ void hw_acc_disable()
 #endif //CONFIG_PLATFORM_IS_MTK && CONFIG_MTK_HW_ACC_HNAT
 
     return;
+}
+
+bool hw_acc_mode_set(hw_acc_ctrl_flags_t flags)
+{
+    if (flags & (HW_ACC_F_DISABLE_ACCEL | HW_ACC_F_PASS_XDP))
+    {
+        hw_acc_disable();
+    }
+    else
+    {
+        hw_acc_enable();
+    }
+    return true;
 }

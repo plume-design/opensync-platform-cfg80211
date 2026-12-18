@@ -65,4 +65,68 @@ struct nl_msg *mtk_vendor_cmd_get_cac_capability(const int family_id, const int 
 
 bool mtk_vendor_cmd_get_cac_capability_parse(struct nl_msg *msg, void **data, uint32_t *len);
 
+struct nl_msg *mtk_vendor_cmd_scan_dump(const int family_id, const int ifindex, const int start_ix, const int end_ix);
+
+bool mtk_vendor_cmd_scan_dump_parse(struct nl_msg *msg, void **data, uint32_t *len);
+
+/* Per-BSS MBO / OCE / station limit configuration.
+ *
+ * The mt_wifi driver owns the AP SME and builds its own beacons, probe
+ * responses and association responses, so none of this can be driven through
+ * hostapd. It is set with MTK_NL80211_VENDOR_SUBCMD_SET_AP_BSS and read back
+ * with MTK_NL80211_VENDOR_SUBCMD_GET_AP_BSS.
+ *
+ * Each field has a _valid companion: on set only the valid ones are put into
+ * the message, on get only the ones the driver actually reported come back.
+ */
+struct mtk_ap_bss_cfg
+{
+    bool mbo_valid;
+    bool mbo;
+
+    bool oce_valid;
+    bool oce;
+
+    bool rssi_thres_valid;
+    int rssi_thres_dbm; /* 0 disables, otherwise -1..-100 */
+
+    bool retry_delay_valid;
+    int retry_delay_sec; /* 0..255 */
+
+    bool max_sta_valid;
+    int max_sta; /* 0 disables the per-BSS limit */
+};
+
+/* What the driver can represent. Values outside these ranges are refused
+ * rather than adjusted: a value rewritten on the way down reads back
+ * different from what was asked for, so a caller comparing the two would
+ * never see them agree, and the configuration error would stay hidden.
+ */
+#define MTK_AP_BSS_CFG_RSSI_THRES_DBM_MIN (-100)
+#define MTK_AP_BSS_CFG_RSSI_THRES_DBM_MAX (-1)
+#define MTK_AP_BSS_CFG_RETRY_DELAY_SEC_MAX 255
+#define MTK_AP_BSS_CFG_MAX_STA_MAX 65535
+
+static inline bool mtk_ap_bss_cfg_rssi_thres_is_valid(const int dbm)
+{
+    if (dbm == 0) return true; /* disabled */
+    return (dbm >= MTK_AP_BSS_CFG_RSSI_THRES_DBM_MIN) && (dbm <= MTK_AP_BSS_CFG_RSSI_THRES_DBM_MAX);
+}
+
+static inline bool mtk_ap_bss_cfg_retry_delay_is_valid(const int sec)
+{
+    return (sec >= 0) && (sec <= MTK_AP_BSS_CFG_RETRY_DELAY_SEC_MAX);
+}
+
+static inline bool mtk_ap_bss_cfg_max_sta_is_valid(const int max_sta)
+{
+    return (max_sta >= 0) && (max_sta <= MTK_AP_BSS_CFG_MAX_STA_MAX);
+}
+
+struct nl_msg *mtk_vendor_cmd_set_ap_bss_msg(const int family_id, const int ifindex, const struct mtk_ap_bss_cfg *cfg);
+
+struct nl_msg *mtk_vendor_cmd_get_ap_bss_msg(const int family_id, const int ifindex);
+
+bool mtk_vendor_cmd_get_ap_bss_parse(struct nl_msg *resp, struct mtk_ap_bss_cfg *cfg);
+
 #endif /* MTK_VENDOR_CMD_H_INCLUDED */

@@ -495,7 +495,7 @@ void nl80211_scan_del(struct nl80211_scan *nl80211_scan)
 {
     if (nl80211_scan == NULL)
     {
-        LOGE("%s: nl80211_scan is NULL", nl80211_scan->name);
+        LOGE("nl80211_scan is NULL");
         return;
     }
     LOGT("%s: delete scan context", nl80211_scan->name);

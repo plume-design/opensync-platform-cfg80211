@@ -1,3 +1,10 @@
+menuconfig PLATFORM_IS_CFG80211
+    bool "cfg80211"
+    help
+        Support for platforms which use the cfg80211 subsystem
+
+if PLATFORM_IS_CFG80211
+
 menuconfig NL80211_INTERFACE_LAYER
     bool "NL80211 interface abstraction layer"
     default y
@@ -79,4 +86,6 @@ config MTK_HW_ACC_FILE_PATH
         This is the file where MAC addresses of OpenFlow rules
         are stored for flushing.
 
-endif
+endif # PLATFORM_IS_MTK
+
+endif # PLATFORM_IS_CFG80211

@@ -26,6 +26,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <const.h>
 #include <log.h>
+#include <string.h>
 
 #include <linux/nl80211.h>
 #include <mtk_vendor_nl80211_copy.h>
@@ -331,4 +332,178 @@ bool mtk_vendor_cmd_get_cac_capability_parse(struct nl_msg *resp, void **data, u
     if (len != NULL) *len = nla_len(frame);
 
     return true;
+}
+
+struct nl_msg *mtk_vendor_cmd_scan_dump(const int family_id, const int ifindex, const int start_ix, const int end_ix)
+{
+    if (family_id < 0) return NULL;
+    if (ifindex == 0) return NULL;
+
+    const int subcmd = MTK_NL80211_VENDOR_SUBCMD_SET_SCAN;
+    struct nl_msg *msg = mtk_vendor_cmd_msg(family_id, subcmd, ifindex);
+    if (WARN_ON(msg == NULL)) return NULL;
+    int err = 0;
+    {
+        void *data = nla_nest_start(msg, NL80211_ATTR_VENDOR_DATA);
+        err |= nla_put_u32(msg, MTK_NL80211_VENDOR_ATTR_SCAN_DUMP_BSS_START_INDEX, start_ix);
+        err |= nla_put_u32(msg, MTK_NL80211_VENDOR_ATTR_SCAN_DUMP_BSS_END_INDEX, end_ix);
+        err |= nla_nest_end(msg, data);
+    }
+    if (err)
+    {
+        nlmsg_free(msg);
+        msg = NULL;
+    }
+    return msg;
+}
+
+bool mtk_vendor_cmd_scan_dump_parse(struct nl_msg *resp, void **data, uint32_t *len)
+{
+    struct nlattr *tb[NL80211_ATTR_MAX + 1];
+    int err = 0;
+
+    err = genlmsg_parse(nlmsg_hdr(resp), 0, tb, ARRAY_SIZE(tb) - 1, NULL);
+    if (err) return false;
+
+    struct nlattr *vendor_data = tb[NL80211_ATTR_VENDOR_DATA];
+    if (vendor_data == NULL) return false;
+
+    struct nlattr *vendor_tb[MTK_NL80211_VENDOR_ATTR_SCAN_MAX + 1];
+    err = nla_parse_nested(vendor_tb, ARRAY_SIZE(vendor_tb) - 1, vendor_data, NULL);
+    if (err) return false;
+
+    struct nlattr *scan_result = vendor_tb[MTK_NL80211_VENDOR_ATTR_GET_SCAN_RESULT];
+    if (scan_result == NULL) return false;
+
+    if (data != NULL) *data = nla_data(scan_result);
+    if (len != NULL) *len = nla_len(scan_result);
+
+    return true;
+}
+
+struct nl_msg *mtk_vendor_cmd_set_ap_bss_msg(const int family_id, const int ifindex, const struct mtk_ap_bss_cfg *cfg)
+{
+    if (family_id < 0) return NULL;
+    if (ifindex == 0) return NULL;
+    if (WARN_ON(cfg == NULL)) return NULL;
+
+    /* Callers are expected to have validated against the driver's limits,
+     * this only guards against a value being silently truncated on encode.
+     */
+    if (WARN_ON(cfg->rssi_thres_valid && !mtk_ap_bss_cfg_rssi_thres_is_valid(cfg->rssi_thres_dbm))) return NULL;
+    if (WARN_ON(cfg->retry_delay_valid && !mtk_ap_bss_cfg_retry_delay_is_valid(cfg->retry_delay_sec))) return NULL;
+    if (WARN_ON(cfg->max_sta_valid && !mtk_ap_bss_cfg_max_sta_is_valid(cfg->max_sta))) return NULL;
+
+    const int subcmd = MTK_NL80211_VENDOR_SUBCMD_SET_AP_BSS;
+    struct nl_msg *msg = mtk_vendor_cmd_msg(family_id, subcmd, ifindex);
+    if (WARN_ON(msg == NULL)) return NULL;
+    int err = 0;
+
+    {
+        void *data = nla_nest_start(msg, NL80211_ATTR_VENDOR_DATA);
+
+        if (cfg->mbo_valid)
+        {
+            err |= nla_put_u8(msg, MTK_NL80211_VENDOR_ATTR_AP_MBO_EN, cfg->mbo ? 1 : 0);
+        }
+
+        if (cfg->oce_valid)
+        {
+            err |= nla_put_u8(msg, MTK_NL80211_VENDOR_ATTR_AP_OCE_EN, cfg->oce ? 1 : 0);
+        }
+
+        if (cfg->rssi_thres_valid)
+        {
+            err |= nla_put_s8(msg, MTK_NL80211_VENDOR_ATTR_ASSOCREQ_RSSI_THRES_INFO, cfg->rssi_thres_dbm);
+        }
+
+        if (cfg->retry_delay_valid)
+        {
+            err |= nla_put_u8(msg, MTK_NL80211_VENDOR_ATTR_AP_OCE_ASSOC_RETRY_DELAY, cfg->retry_delay_sec);
+        }
+
+        if (cfg->max_sta_valid)
+        {
+            err |= nla_put_u16(msg, MTK_NL80211_VENDOR_ATTR_AP_BSS_MAX_STA, cfg->max_sta);
+        }
+
+        err |= nla_nest_end(msg, data);
+    }
+
+    if (err)
+    {
+        nlmsg_free(msg);
+        msg = NULL;
+    }
+
+    return msg;
+}
+
+struct nl_msg *mtk_vendor_cmd_get_ap_bss_msg(const int family_id, const int ifindex)
+{
+    if (family_id < 0) return NULL;
+    if (ifindex == 0) return NULL;
+
+    const int subcmd = MTK_NL80211_VENDOR_SUBCMD_GET_AP_BSS;
+    /* The reply always carries the full set, no attributes are needed. */
+    return mtk_vendor_cmd_msg(family_id, subcmd, ifindex);
+}
+
+bool mtk_vendor_cmd_get_ap_bss_parse(struct nl_msg *resp, struct mtk_ap_bss_cfg *cfg)
+{
+    struct nlattr *tb[NL80211_ATTR_MAX + 1];
+    int err = 0;
+
+    if (WARN_ON(cfg == NULL)) return false;
+    memset(cfg, 0, sizeof(*cfg));
+
+    err = genlmsg_parse(nlmsg_hdr(resp), 0, tb, ARRAY_SIZE(tb) - 1, NULL);
+    if (err) return false;
+
+    struct nlattr *vendor_data = tb[NL80211_ATTR_VENDOR_DATA];
+    if (vendor_data == NULL) return false;
+
+    struct nlattr *vendor_tb[MTK_NL80211_VENDOR_AP_BSS_ATTR_MAX + 1];
+    err = nla_parse_nested(vendor_tb, ARRAY_SIZE(vendor_tb) - 1, vendor_data, NULL);
+    if (err) return false;
+
+    struct nlattr *a;
+
+    a = vendor_tb[MTK_NL80211_VENDOR_ATTR_AP_MBO_EN];
+    if (a != NULL)
+    {
+        cfg->mbo_valid = true;
+        cfg->mbo = (nla_get_u8(a) != 0);
+    }
+
+    a = vendor_tb[MTK_NL80211_VENDOR_ATTR_AP_OCE_EN];
+    if (a != NULL)
+    {
+        cfg->oce_valid = true;
+        cfg->oce = (nla_get_u8(a) != 0);
+    }
+
+    a = vendor_tb[MTK_NL80211_VENDOR_ATTR_ASSOCREQ_RSSI_THRES_INFO];
+    if (a != NULL)
+    {
+        cfg->rssi_thres_valid = true;
+        cfg->rssi_thres_dbm = (int)nla_get_s8(a);
+    }
+
+    a = vendor_tb[MTK_NL80211_VENDOR_ATTR_AP_OCE_ASSOC_RETRY_DELAY];
+    if (a != NULL)
+    {
+        cfg->retry_delay_valid = true;
+        cfg->retry_delay_sec = (int)nla_get_u8(a);
+    }
+
+    a = vendor_tb[MTK_NL80211_VENDOR_ATTR_AP_BSS_MAX_STA];
+    if (a != NULL)
+    {
+        cfg->max_sta_valid = true;
+        cfg->max_sta = (int)nla_get_u16(a);
+    }
+
+    /* A reply with none of the attributes present is not a usable state. */
+    return cfg->mbo_valid || cfg->oce_valid || cfg->rssi_thres_valid || cfg->retry_delay_valid || cfg->max_sta_valid;
 }

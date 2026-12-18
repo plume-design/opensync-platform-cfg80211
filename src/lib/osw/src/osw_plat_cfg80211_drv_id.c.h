@@ -46,25 +46,27 @@ static const char *osw_plat_cfg80211_drv_id_to_cstr(enum osw_plat_cfg80211_drv_i
     return "???";
 }
 
-static enum osw_plat_cfg80211_drv_id osw_plat_cfg80211_drv_id_get(const char *phy_name)
+static enum osw_plat_cfg80211_drv_id osw_plat_cfg80211_drv_id_get(const char *wiphy_name)
 {
-    const char *path = strfmta("/sys/class/ieee80211/%s/device/driver", phy_name);
+    if (WARN_ON(wiphy_name == NULL)) return OSW_PLAT_CFG80211_DRV_ID_UNKNOWN;
+    const char *path = strfmta("/sys/class/ieee80211/%s/device/driver", wiphy_name);
     char buf[PATH_MAX];
     const ssize_t len = os_readlink(path, buf, sizeof(buf));
     if (len < 0) return OSW_PLAT_CFG80211_DRV_ID_UNKNOWN;
     char *name = basename(buf);
     if (name == NULL) return OSW_PLAT_CFG80211_DRV_ID_UNKNOWN;
     if (strcmp(name, "mt7915e") == 0) return OSW_PLAT_CFG80211_DRV_ID_MT76;
+    if (strcmp(name, "mt7996e") == 0) return OSW_PLAT_CFG80211_DRV_ID_MT76;
     if (strcmp(name, "mt7990") == 0) return OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI;
     return OSW_PLAT_CFG80211_DRV_ID_UNKNOWN;
 }
 
-static bool osw_plat_cfg80211_drv_id_is_unknown(const char *phy_name)
+static bool osw_plat_cfg80211_drv_id_is_unknown(const char *wiphy_name)
 {
-    return osw_plat_cfg80211_drv_id_get(phy_name) == OSW_PLAT_CFG80211_DRV_ID_UNKNOWN;
+    return osw_plat_cfg80211_drv_id_get(wiphy_name) == OSW_PLAT_CFG80211_DRV_ID_UNKNOWN;
 }
 
-static bool osw_plat_cfg80211_has_mwctl(const char *phy_name)
+static bool osw_plat_cfg80211_has_mwctl(const char *wiphy_name)
 {
-    return (osw_plat_cfg80211_drv_id_get(phy_name) == OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI);
+    return (osw_plat_cfg80211_drv_id_get(wiphy_name) == OSW_PLAT_CFG80211_DRV_ID_MTK_WIFI);
 }
